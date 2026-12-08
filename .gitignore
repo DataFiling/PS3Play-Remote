@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Pairing material and Sony key files must never be committed.
+*.orp
+keys.json
+pairing.json
+export.orp
+keys.orp
+
+# Firmware and proprietary binaries.
+*.sprx
+*.pup
+*.PUP
+*.bin
+!tests/fixtures/*.bin

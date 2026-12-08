@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+      - name: Unit and mock-session tests
+        run: uv run pytest
+      - name: CLI smoke
+        run: |
+          uv run ps3rp --help
+          uv run ps3rp doctor
+          uv run ps3rp pair wizard
+          uv run ps3rp self-test
