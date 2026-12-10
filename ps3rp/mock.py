@@ -46,7 +46,6 @@ from ps3rp.protocol import (
     build_reply,
     format_chunk,
 )
-from ps3rp.register import open_sealed, pack_response, unpack_request
 from ps3rp.pairing import Profile
 
 
@@ -65,6 +64,10 @@ class MockPS3:
     encrypt_pad: bool = False
     reg_secrets: dict[str, RegistrationSecrets] = field(default_factory=dict)
     reg_context: bytes = b""
+    reg_pin: int = 0
+    reg_accept: str = ""
+    reg_device_id: bytes = b""
+    reg_device_mac: bytes = b""
     issued_pkey: bytes = b"\x11" * 16
     frame_interval: float = 0.02
 
@@ -82,6 +85,13 @@ class MockPS3:
         self._udp: socket.socket | None = None
         self._lock = threading.Lock()
         self._counter = 0
+        self.reg_failures = 0
+        self.reg_locked = False
+
+    def reset_registration(self) -> None:
+        """Simulate leaving and re-entering Register Device. The 3-failure lock resets."""
+        self.reg_failures = 0
+        self.reg_locked = False
 
     def start(self) -> int:
         tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -380,35 +390,76 @@ class MockPS3:
         return rest[:size], rest[size:]
 
     def _regist(self, conn: socket.socket, message) -> None:
-        kind = message.header("PREMO-Platform-Info") or "PC"
-        secrets = self.reg_secrets.get(kind)
-        if secrets is None or len(self.reg_context) != 8:
-            self._refuse(conn)
+        from ps3rp.register import open_pc_request, response_ciphertext
+
+        if self.reg_locked or not self.reg_accept or "PC" not in self.reg_secrets:
+            self._reg_error(conn, "80029820")
             return
-        length = int(message.header("Content-Length") or "0")
+        length = int((message.header("Content-Length") or "0").strip() or "0")
         try:
             body, _rest = read_exact(conn, length, message.rest)
         except Exception:
-            self._refuse(conn)
+            self._reg_error(conn, "80029821")
             return
         try:
-            plain, material = open_sealed(body, secrets, self.reg_context, kind)
-            got_kind, _device_id, _mac, nickname = unpack_request(plain)
+            fields, _key, final_iv = open_pc_request(
+                body,
+                self.reg_secrets["PC"],
+                self.reg_pin,
+                self.reg_device_mac,
+                self.reg_accept,
+            )
+            device_id = bytes.fromhex(fields.get("Client-Id", ""))
+            mac = bytes.fromhex(fields.get("Client-Mac", ""))
         except Exception:
-            self._refuse(conn)
+            self._fail_reg(conn)
             return
-        if got_kind != kind:
-            self._refuse(conn)
+        if (
+            fields.get("Client-Type") != "VITA"
+            or device_id != self.reg_device_id
+            or mac != self.reg_device_mac
+        ):
+            self._fail_reg(conn)
             return
-        response = pack_response(self.issued_pkey, self.profile.ps3_mac_bytes() or b"\xaa" * 6, nickname or "Mock PS3")
-        from ps3rp.crypto import registration_schedule
-
-        key, iv = registration_schedule(kind, material, secrets, self.reg_context)
-        sealed = aes_encrypt(align16(response), key, iv) + material
+        nickname = fields.get("Client-Nickname") or "Mock PS3"
+        sealed = response_ciphertext(
+            self.issued_pkey,
+            self.profile.ps3_mac_bytes() or b"\xaa" * 6,
+            nickname,
+            self.reg_secrets["PC"],
+            self.reg_pin,
+            self.reg_device_mac,
+            self.reg_accept,
+            final_iv,
+        )
         send_response(
             conn,
             200,
             "OK",
-            [("Connection", "close"), ("Content-Length", str(len(sealed))), ("PREMO-Version", "0.3")],
+            [
+                ("Connection", "close"),
+                ("Content-Length", f"{len(sealed):10d}"),
+                ("PREMO-Version", "0.3"),
+            ],
             sealed,
+        )
+
+    def _fail_reg(self, conn: socket.socket) -> None:
+        self.reg_failures += 1
+        if self.reg_failures >= 3:
+            self.reg_locked = True
+        self._reg_error(conn, "80029820")
+
+    def _reg_error(self, conn: socket.socket, code: str) -> None:
+        send_response(
+            conn,
+            403,
+            "Forbidden",
+            [
+                ("Connection", "close"),
+                ("Pragma", "no-cache"),
+                ("Content-Length", "0"),
+                ("PREMO-Version", "0.3"),
+                ("PREMO-Application-Reason", code),
+            ],
         )

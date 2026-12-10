@@ -132,13 +132,70 @@ uv run ps3rp pair import-json pairing.json
 
 ### Registering a PC with no PSP or Vita
 
-`ps3rp register` sends `POST /sce/premo/regist` using the key schedule published from firmware: PSP, Phone, and PC each mix a 16-byte key material with a static XOR key, then mix an **8-byte context** into the IV. You must pass both values. This program does not contain them, and as of the March 2026 public research the context value is still unidentified. Consoles in that research answered `80029820`.
+Public notes through March 2026 (the decompiled `sysconf_plugin` handler in [PsOldRemotePlay](https://github.com/dsdmsa/PsOldRemotePlay/blob/main/research/pupps3/ghidra_findings/20_DECOMPILED_REGISTRATION_HANDLER.md), the [research compilation](https://github.com/dsdmsa/PsOldRemotePlay/blob/main/research/pupps3/ghidra_findings/21_RESEARCH_COMPILATION.md), and Chiaki's solved PS4 registration) agree on the body and disagree on one 8-byte value.
 
-A VAIO registration used a hardware machine id (`SuGetMachineIDEx` in Sony's Windows client), not a PIN you can retype. This client cannot reproduce that id.
+For the PS3 menu entry **PC**:
 
-So: treat `ps3rp register` as a way to try a context you already believe is correct, and as the path the mock uses in tests. Do not expect a retail PS3 to accept it. `uv run ps3rp pair wizard` prints the same warning.
+- The body is 480 bytes (`0x1E0`) of padding, then AES-128-CBC ciphertext. PS4 Remote Play uses that same prefix.
+- The plaintext is text: `Client-Type`, `Client-Id`, `Client-Mac`, `Client-Nickname`. The PC menu expects Client-Type `VITA`.
+- The 16-byte key material is derived from the PIN on the console (it is not the 16 random bytes a PSP/Phone client appends).
+- The IV base is XORed with an 8-byte context. The decompile reads that as the PIN at the start of the registration struct. Twenty-two PIN encodings were tried against real consoles and returned `80029820`, but those requests did not use this body, so they do not retire the PIN reading.
+- The response is encrypted with the IV left after the request decrypt (the last ciphertext block).
+- Three failures end registration. The error is `80029820`.
 
-On the console, registration mode opens TCP 9293 on the wired interface and can also stand up an ad-hoc network. Connect the PC yourself. This repository does not include an ad-hoc passphrase.
+`ps3rp register --guide` tries nine candidates, three per session, and resumes on the next run. Confidence is modest: the body layout is the part the firmware notes actually specify; the PIN-to-IV step is the best public hypothesis and is still unproven on hardware. A VAIO client also feeds a hardware machine id (`SuGetMachineIDEx`) into its context. This program cannot reproduce that id. One candidate uses this PC's MAC instead.
+
+Before the first run, put the PC registration constants in `keys.json`. They are firmware bytes (`DAT_00150ee0` and `DAT_00150ef0` in the write-up above) and are not shipped here:
+
+```json
+"registration": {
+  "PC": {
+    "xor_key": "<32 hex chars, DAT_00150ee0>",
+    "iv_base": "<32 hex chars, DAT_00150ef0>"
+  }
+}
+```
+
+Then, with the PS3 and the PC on the same wired LAN:
+
+1. On the PS3: Settings → Remote Play Settings → Register Device, and choose **PC** (or Computer), not PSP.
+2. Leave the PIN on the screen. Registration opens TCP 9293 on the wired port. Ethernet is the path this command uses. The ad-hoc SSID is `PS3REGIST_` plus four digits; its passphrase is a static string in the same write-up and is not included here.
+3. On the PC:
+
+```bash
+uv run ps3rp register --guide --host 192.168.1.32 --pin 12345678
+```
+
+Use the PIN you see, not this example. The command waits 2.5 seconds between attempts, logs each HTTP status and error code, and stops after three replies. It does not log the PIN, the keys, or the shared secret.
+
+4. If all three fail, the PS3 has left registration. Open Register Device again, read the **new** PIN, and run the same command with that PIN. Progress is in `~/.config/ps3-remote-play/register-progress.json`, so the next three candidates run. Nine candidates means three sessions.
+5. On success the profile `registered-pc` is saved and the shared key is not printed. If a later session is refused, try `--platform VITA` and then `PSP`.
+
+Send back `~/.config/ps3-remote-play/register-attempts.log`. A line looks like:
+
+```
+2026-12-08T17:00:01Z	index=0	name=pc-km-u32be-iv-u64be	http=403	error=80029820
+```
+
+The nine names, in order:
+
+| Candidate | Why it is in the list |
+| --- | --- |
+| `pc-km-u32be-iv-u64be` | PS4 key shape (PIN as 4-byte big-endian plus zeros) and the decompiler's 8-byte big-endian PIN as the IV mask |
+| `pc-km-ascii-iv-u64be` | PIN digits as the 16-byte key, same IV |
+| `pc-km-u32be-iv-u32high` | PIN in the first four bytes of the IV mask |
+| `pc-km-u32be-iv-ascii` | IV mask is the eight digits on screen |
+| `pc-km-halves-iv-halves` | The ad-hoc passphrase swaps the PIN halves |
+| `pc-km-u32be-iv-zero` | IV mask left empty |
+| `pc-km-u32be-iv-mac` | This PC's MAC, standing in for the VAIO machine id |
+| `pc-km-u64be-iv-u64le` | The same integers with the opposite endian |
+| `pc-lf-km-u32be-iv-u64be` | First candidate again, with a bare line feed, matching the decompiled request check |
+
+`--reset` starts the list over. That is only useful with a fresh PIN.
+
+#### Optional: a console you can already read
+
+If the PS3 is on custom firmware or HEN and you already have FTP (webMAN or similar), registration can be skipped. `/dev_flash2/etc/xRegistry.sys` is an unencrypted settings file. Remote Play devices live under `/setting/premo/psp01/` through `psp05/`: `id` (16 bytes), `macAddress` (6 bytes), `nickname`, `keyType`, and `key` (the 16-byte shared secret). Back the file up first. A tool such as ManaGunZ or stoker25's xRegistry editor can add a slot whose `key` you choose. Import that same id, MAC, and key with `ps3rp pair import-json`. This is optional. A stock console does not need it, and a bad edit can disturb other settings. This program does not write the file.
 
 ## Run
 
@@ -203,7 +260,7 @@ These are properties of PS3 Remote Play, not of this window.
 - **Network.** The PS3 should be on Ethernet if you can. Wi-Fi on older consoles is 2.4 GHz only. The PC opens TCP 9293 for the session, video, audio, control, and pad channels, and sends UDP `SRCH` to 9293 and to 1119 (a second discovery port reported against later firmware). Replies are matched by address. After discovery the TCP connection uses port 9293. Internet play needs the console reachable on TCP/UDP 9293; this client does not punch NAT.
 - **Latency.** This is a 2006–2007 streaming design aimed at a PSP. It will not feel like a PS5 Remote Play client. Use a wired console and a 5 GHz or wired PC, and keep the bitrate inside what your Wi-Fi can hold.
 - **Pad encryption.** On a LAN the historical client sent pad reports in the clear and encrypted them only for an internet session. That is the default here. `--encrypt-pad` or `--wan` encrypts them with the session key, CBC continuing across reports. If a console ignores your input, try the other setting. Reports are the 128-byte PSP layout, 60 of them per HTTP body, then a short acknowledgement and another body.
-- **PC registration and VAIO.** Unsolved in public, and unsolved here. Do not buy a VAIO or a PSP solely on the strength of `ps3rp register`.
+- **PC registration.** The body layout is implemented from the decompiled handler and checked against the mock. Whether a console accepts one of the nine PIN candidates is not known. A VAIO machine id is not something this client can copy. Do not buy a PSP solely on the strength of `ps3rp register --guide`.
 
 ## What is verified
 
@@ -217,7 +274,7 @@ Verified in CI, against the mock, with synthetic keys (not firmware keys):
 - A Cross press encoded into the PSP report, encrypted, and observed by the mock.
 - `session-term` on disconnect.
 - ORP `export.orp` / `keys.orp` import, secret files left at mode `0600`, and logs that do not contain the key bytes.
-- The experimental registration body, encrypted with the published PSP/Phone/PC schedule, round-tripped through the mock only.
+- PC registration: 480-byte prefix, `Client-Type: VITA` text fields, response decrypted with the IV left after the request, the guided list stopping after three `80029820` replies and resuming at the next candidate. The mock accepts only the candidate it was told to accept.
 - The launcher and the stream HUD draw under SDL's dummy video driver. `ps3rp demo` connects to the mock and shows a frame.
 
 Not verified, because there is no PS3 on this network:

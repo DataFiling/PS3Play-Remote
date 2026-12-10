@@ -24,7 +24,7 @@ from ps3rp.discovery import discover, wake
 from ps3rp.errors import PS3RPError
 from ps3rp.pairing import active_profile, import_orp, import_pairing_json, load_profiles, upsert_profile
 from ps3rp.protocol import BITRATES, FRAMERATES, PLATFORMS, RESOLUTIONS
-from ps3rp.register import explain_path, perform_registration
+from ps3rp.register import explain_path
 from ps3rp.ui import AppOptions, run_app
 
 
@@ -88,16 +88,16 @@ def _parser() -> argparse.ArgumentParser:
     wizard = pair_sub.add_parser("wizard", help="print the pairing steps that actually work")
     wizard.set_defaults(func=cmd_wizard)
 
-    register = sub.add_parser("register", help="experimental PC registration (not known to work on a real PS3)")
+    register = sub.add_parser("register", help="try PC registration while the PS3 shows a PIN")
     register.add_argument("--host", required=True)
     register.add_argument("--port", type=int, default=9293)
-    register.add_argument("--type", default="PC", choices=["PSP", "Phone", "PC"])
-    register.add_argument("--km", required=True, help="16-byte key material, hex")
-    register.add_argument("--context", required=True, help="8-byte IV context, hex")
+    register.add_argument("--guide", action="store_true", help="try the candidate list, three at a time")
+    register.add_argument("--pin", default="", help="PIN shown on the PS3")
+    register.add_argument("--delay", type=float, default=2.5)
+    register.add_argument("--reset", action="store_true", help="start the candidate list over")
     register.add_argument("--device-id", default="")
-    register.add_argument("--device-mac", required=True)
+    register.add_argument("--device-mac", default="")
     register.add_argument("--nickname", default="PC")
-    register.add_argument("--name", default="registered")
     register.set_defaults(func=cmd_register)
 
     ui = sub.add_parser("ui", help="open the window")
@@ -287,10 +287,15 @@ Vita: if you already extracted the same three values (device id, device MAC,
 shared pkey), save them as pairing JSON and `ps3rp pair import-json`.
 This program does not dump a Vita or a PS3.
 
-Experimental registration without a PSP (`ps3rp register`) implements the
-published request, but the 8-byte IV context is still unknown. Expect a real
-PS3 to answer 80029820. A VAIO PC registration used a hardware machine id
-this client cannot reproduce.
+Without a PSP, while the PS3 is in Register Device for a PC:
+
+  ps3rp register --guide --host <ps3-ip> --pin <digits on screen>
+
+The console allows 3 failures and then leaves registration mode. The
+command tries 3 candidates, writes register-attempts.log, and stops.
+Open Register Device again, use the new PIN, and run it again. It
+continues down the list. The README names each candidate and the
+optional HEN registry route.
 """
     )
     print(explain_path())
@@ -299,52 +304,42 @@ this client cannot reproduce.
 
 def cmd_register(args: argparse.Namespace) -> int:
     from ps3rp.config import parse_hex
+    from ps3rp.register import ATTEMPTS, run_guide
 
+    if not args.guide:
+        raise PS3RPError(
+            "Pass --guide --pin <digits on the PS3>. "
+            f"The list has {len(ATTEMPTS)} candidates and sends 3 per registration session."
+        )
     keys = load_keys()
-    secrets = keys.registration.get(args.type)
+    secrets = keys.registration.get("PC")
     if secrets is None:
         raise PS3RPError(
-            f"keys.json has no registration.xor_key and registration.iv_base for {args.type}. "
-            "Those constants are not shipped with this program."
+            "keys.json needs registration.PC.xor_key and registration.PC.iv_base "
+            "(16 bytes each). Those firmware constants are not in this program. "
+            "Copy DAT_00150ee0 and DAT_00150ef0 from the public PsOldRemotePlay "
+            "registration notes into that file, chmod 600, and run this again."
         )
-    device_id = parse_hex(args.device_id, 16, "device-id") if args.device_id else os.urandom(16)
-    mac = parse_hex(args.device_mac.replace(":", ""), 6, "device-mac")
-    km = parse_hex(args.km, 16, "km")
-    context = parse_hex(args.context, 8, "context")
-    print("This registration path is experimental and is not known to succeed on a retail PS3.")
-    pkey, ps3_mac, nickname = perform_registration(
+    if not str(args.pin).isdigit():
+        raise PS3RPError("Pass --pin with the number on the PS3 screen.")
+    mac = parse_hex(args.device_mac.replace(":", ""), 6, "device-mac") if args.device_mac else None
+    device_id = parse_hex(args.device_id, 16, "device-id") if args.device_id else None
+    result = run_guide(
         args.host,
         args.port,
-        args.type,
-        device_id,
-        mac,
-        args.nickname,
+        int(args.pin),
         secrets,
-        km,
-        context,
-    )
-    from ps3rp.protocol import mac_text
-
-    profile = active_profile()
-    from ps3rp.pairing import Profile
-
-    saved = Profile(
-        name=args.name,
-        host=args.host,
-        port=args.port,
-        platform=args.type,
-        owner=args.nickname,
-        ps3_mac=mac_text(ps3_mac),
-        ps3_nickname=nickname,
-        device_mac=args.device_mac,
+        nickname=args.nickname,
+        device_mac=mac,
         device_id=device_id,
-        pkey=pkey,
+        delay=args.delay,
+        reset=args.reset,
     )
-    if profile and profile.name == saved.name:
-        saved.host = saved.host or profile.host
-    upsert_profile(saved)
-    print(f"Saved profile {saved.name}. The shared key stays in the pairing file and is not printed.")
-    return 0
+    print(result.message)
+    if result.tried:
+        print("Tried: " + ", ".join(result.tried))
+    print(f"Result log: {result.log_path}")
+    return 0 if result.saved or result.tried else 1
 
 
 def cmd_ui(args: argparse.Namespace) -> int:

@@ -37,9 +37,9 @@ def format_headers(headers: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _read_until(sock: socket.socket, buf: bytes, marker: bytes, limit: int = 65536) -> tuple[bytes, bytes]:
-    while marker not in buf:
-        if len(buf) > limit:
+def read_http_message(sock: socket.socket, buf: bytes = b"") -> HttpMessage:
+    while b"\r\n\r\n" not in buf and b"\n\n" not in buf:
+        if len(buf) > 65536:
             raise PS3RPError("HTTP header block is too large")
         try:
             chunk = sock.recv(4096)
@@ -48,16 +48,16 @@ def _read_until(sock: socket.socket, buf: bytes, marker: bytes, limit: int = 655
         if not chunk:
             break
         buf += chunk
-    if marker not in buf:
+    crlf = buf.find(b"\r\n\r\n")
+    lf = buf.find(b"\n\n")
+    if crlf == -1 and lf == -1:
         raise PS3RPError("connection closed before the HTTP headers finished")
-    head, rest = buf.split(marker, 1)
-    return head, rest
-
-
-def read_http_message(sock: socket.socket, buf: bytes = b"") -> HttpMessage:
-    head, rest = _read_until(sock, buf, b"\r\n\r\n")
-    text = head.decode("iso-8859-1", "replace")
-    lines = text.split("\r\n")
+    if crlf != -1 and (lf == -1 or crlf <= lf):
+        head, rest = buf[:crlf], buf[crlf + 4 :]
+        lines = head.decode("iso-8859-1", "replace").split("\r\n")
+    else:
+        head, rest = buf[:lf], buf[lf + 2 :]
+        lines = head.decode("iso-8859-1", "replace").split("\n")
     if not lines or not lines[0]:
         raise PS3RPError("empty HTTP message")
     parts = lines[0].split(" ", 2)
